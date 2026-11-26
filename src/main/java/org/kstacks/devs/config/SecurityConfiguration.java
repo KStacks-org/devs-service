@@ -14,6 +14,7 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.convert.converter.Converter;
 import org.springframework.security.authentication.AbstractAuthenticationToken;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -34,6 +35,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.List;
+import java.util.stream.Stream;
 
 @Configuration(proxyBeanMethods = false)
 public class SecurityConfiguration {
@@ -87,12 +89,13 @@ public class SecurityConfiguration {
         SecurityFilterChain jwtFilterChain(
                 HttpSecurity http,
                 SecurityProperties properties,
-                @Qualifier("corsConfigurationSource") CorsConfigurationSource cors) throws Exception {
-            var adminAuthorities = properties.adminRoles().stream()
+                @Qualifier("corsConfigurationSource") CorsConfigurationSource cors
+        ) throws Exception {
+            String[] adminAuthorities = properties.adminRoles().stream()
                     .map(role -> role.startsWith("ROLE_") ? role : "ROLE_" + role)
                     .toArray(String[]::new);
-            http
-                    .csrf(csrf -> csrf.disable())
+
+            http.csrf(AbstractHttpConfigurer::disable)
                     .cors(configurer -> configurer.configurationSource(cors))
                     .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                     .authorizeHttpRequests(auth -> auth
@@ -101,13 +104,16 @@ public class SecurityConfiguration {
                                     DispatcherType.ERROR)
                             .permitAll()
                             .requestMatchers(
-                                "/actuator/health/**",
-                                "/devs/api/v1/public/**")
-                            .permitAll()
+                                "/actuator/health/liveness",
+                                "/actuator/health/readiness",
+                                "/devs/api/v1/public/**"
+                            ).permitAll()
+                            .requestMatchers("/actuator/**").hasAnyAuthority(adminAuthorities)
                             .requestMatchers("/devs/api/v1/admin/**").hasAnyAuthority(adminAuthorities)
-                            .anyRequest().authenticated())
-                    .oauth2ResourceServer(resource -> resource.jwt(
+                            .anyRequest().authenticated()
+                    ).oauth2ResourceServer(resource -> resource.jwt(
                             jwt -> jwt.jwtAuthenticationConverter(new RolesConverter(properties))));
+
             return http.build();
         }
     }
@@ -119,9 +125,9 @@ public class SecurityConfiguration {
         SecurityFilterChain lockedFilterChain(
                 HttpSecurity http,
                 SecurityProperties properties,
-                @Qualifier("corsConfigurationSource") CorsConfigurationSource cors) throws Exception {
-            http
-                    .csrf(csrf -> csrf.disable())
+                @Qualifier("corsConfigurationSource") CorsConfigurationSource cors
+        ) throws Exception {
+            http.csrf(AbstractHttpConfigurer::disable)
                     .cors(configurer -> configurer.configurationSource(cors))
                     .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                     .authorizeHttpRequests(auth -> {
@@ -130,7 +136,8 @@ public class SecurityConfiguration {
                                 DispatcherType.ERROR).permitAll();
 
                         auth.requestMatchers(
-                                "/actuator/health/**",
+                                "/actuator/health/liveness",
+                                "/actuator/health/readiness",
                                 "/devs/api/v1/public/**").permitAll();
 
                         if (properties.allowInsecureAdmin()) {
@@ -141,8 +148,8 @@ public class SecurityConfiguration {
 
                         auth.anyRequest().denyAll();
                     })
-                    .httpBasic(httpBasic -> httpBasic.disable())
-                    .formLogin(form -> form.disable());
+                    .httpBasic(AbstractHttpConfigurer::disable)
+                    .formLogin(AbstractHttpConfigurer::disable);
             return http.build();
         }
     }
@@ -164,7 +171,7 @@ public class SecurityConfiguration {
             }
             var scopes = jwt.getClaimAsString("scope");
             if (scopes != null) {
-                scopes.lines().flatMap(line -> List.of(line.split(" ")).stream())
+                scopes.lines().flatMap(line -> Stream.of(line.split(" ")))
                         .filter(scope -> !scope.isBlank())
                         .map(scope -> new SimpleGrantedAuthority("SCOPE_" + scope))
                         .forEach(authorities::add);
