@@ -17,6 +17,8 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -36,20 +38,31 @@ class MediaPurgeJobTests {
 
     @BeforeEach
     void setUp() {
-        var locations = new StaticHlsLocationResolver(new StaticHlsProperties(
+        StaticHlsLocationResolver locations = new StaticHlsLocationResolver(new StaticHlsProperties(
             true, URI.create("https://video.example.test/"), "pilots", Duration.ofSeconds(2)
         ));
         job = new MediaPurgeJob(
-            repository, captionUploads, storage, locations, new MediaProperties(1_000, 20)
+                repository,
+                captionUploads,
+                storage,
+                locations,
+                new MediaProperties(1_000, 20)
         );
-        lenient().when(captionUploads.findByStatusAndCreatedAtLessThanEqual(eq(CaptionUploadStatus.COMPLETED), any()))
-            .thenReturn(List.of());
+        lenient().when(captionUploads.findByStatusInAndCreatedAtLessThanEqual(
+            eq(Set.of(CaptionUploadStatus.COMPLETED, CaptionUploadStatus.UPLOADING)), any()
+        )).thenReturn(List.of());
         lenient().when(captionUploads.findByMediaId(any())).thenReturn(List.of());
     }
 
     @Test
     void removesTheWholeStaticHlsPackageBeforeDeletingItsRow() {
-        var media = MediaAssetEntity.staticHls("pilots/course/v1/master.m3u8", 60, null, "v1", List.of());
+        MediaAssetEntity media = MediaAssetEntity.staticHls(
+                "pilots/course/v1/master.m3u8",
+                60,
+                null,
+                "v1",
+                List.of()
+        );
         media.softDelete(Duration.ofDays(7));
         when(repository.findExpiredForPurge(any(), eq(MediaStatus.DELETED))).thenReturn(List.of(media));
 
@@ -61,7 +74,13 @@ class MediaPurgeJobTests {
 
     @Test
     void keepsTheDatabaseRowWhenObjectCleanupFailsSoTheJobCanRetry() {
-        var media = MediaAssetEntity.staticHls("pilots/course/v1/master.m3u8", 60, null, "v1", List.of());
+        MediaAssetEntity media = MediaAssetEntity.staticHls(
+                "pilots/course/v1/master.m3u8",
+                60,
+                null,
+                "v1",
+                List.of()
+        );
         media.softDelete(Duration.ofDays(7));
         when(repository.findExpiredForPurge(any(), eq(MediaStatus.DELETED))).thenReturn(List.of(media));
         doThrow(new IllegalStateException("R2 unavailable")).when(storage).deletePrefix("pilots/course/v1/");
@@ -73,10 +92,16 @@ class MediaPurgeJobTests {
 
     @Test
     void removesManagedCaptionObjectsBeforeDeletingTheirMediaRow() {
-        var media = MediaAssetEntity.staticHls("pilots/course/v1/master.m3u8", 60, null, "v1", List.of());
+        MediaAssetEntity media = MediaAssetEntity.staticHls(
+                "pilots/course/v1/master.m3u8",
+                60,
+                null,
+                "v1",
+                List.of()
+        );
         media.softDelete(Duration.ofDays(7));
-        var upload = CaptionUploadEntity.uploading(
-            java.util.UUID.randomUUID(), "pilots/captions/managed/en.vtt", "en.vtt", "text/vtt", 32
+        CaptionUploadEntity upload = CaptionUploadEntity.uploading(
+            UUID.randomUUID(), "pilots/captions/managed/en.vtt", "en.vtt", "text/vtt", 32
         );
         upload.complete();
         upload.attachTo(media.getId());
@@ -93,16 +118,49 @@ class MediaPurgeJobTests {
 
     @Test
     void removesCompletedCaptionUploadsAfterTheStaleUploadWindow() {
-        var upload = CaptionUploadEntity.uploading(
-            java.util.UUID.randomUUID(), "pilots/captions/orphan/en.vtt", "en.vtt", "text/vtt", 32
+        CaptionUploadEntity upload = CaptionUploadEntity.uploading(
+            UUID.randomUUID(), "pilots/captions/orphan/en.vtt", "en.vtt", "text/vtt", 32
         );
         upload.complete();
-        when(captionUploads.findByStatusAndCreatedAtLessThanEqual(eq(CaptionUploadStatus.COMPLETED), any()))
-            .thenReturn(List.of(upload));
+        when(captionUploads.findByStatusInAndCreatedAtLessThanEqual(
+            eq(Set.of(CaptionUploadStatus.COMPLETED, CaptionUploadStatus.UPLOADING)), any()
+        )).thenReturn(List.of(upload));
 
         job.purgeExpired();
 
         verify(storage).delete("pilots/captions/orphan/en.vtt");
+        verify(captionUploads).delete(upload);
+    }
+
+    @Test
+    void removesStaleUploadingCaptionAndItsObjectWhenPresentInStorage() {
+        CaptionUploadEntity upload = CaptionUploadEntity.uploading(
+            UUID.randomUUID(), "pilots/captions/abandoned/en.vtt", "en.vtt", "text/vtt", 32
+        );
+        when(captionUploads.findByStatusInAndCreatedAtLessThanEqual(
+            eq(Set.of(CaptionUploadStatus.COMPLETED, CaptionUploadStatus.UPLOADING)), any()
+        )).thenReturn(List.of(upload));
+        when(storage.exists("pilots/captions/abandoned/en.vtt")).thenReturn(true);
+
+        job.purgeExpired();
+
+        verify(storage).delete("pilots/captions/abandoned/en.vtt");
+        verify(captionUploads).delete(upload);
+    }
+
+    @Test
+    void removesStaleUploadingCaptionRowWithoutDeletingWhenObjectIsMissing() {
+        CaptionUploadEntity upload = CaptionUploadEntity.uploading(
+            UUID.randomUUID(), "pilots/captions/never-uploaded/en.vtt", "en.vtt", "text/vtt", 32
+        );
+        when(captionUploads.findByStatusInAndCreatedAtLessThanEqual(
+            eq(Set.of(CaptionUploadStatus.COMPLETED, CaptionUploadStatus.UPLOADING)), any()
+        )).thenReturn(List.of(upload));
+        when(storage.exists("pilots/captions/never-uploaded/en.vtt")).thenReturn(false);
+
+        job.purgeExpired();
+
+        verify(storage, never()).delete("pilots/captions/never-uploaded/en.vtt");
         verify(captionUploads).delete(upload);
     }
 }
