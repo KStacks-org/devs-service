@@ -1,6 +1,8 @@
 package org.kstacks.devs.media.infrastructure;
 
+import org.kstacks.devs.config.MediaProperties;
 import org.kstacks.devs.config.R2Properties;
+import org.kstacks.devs.config.StaticHlsProperties;
 import org.kstacks.devs.media.application.ObjectStorage;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
@@ -44,22 +46,25 @@ public class R2Configuration {
         S3Client client,
         S3Presigner presigner,
         R2Properties r2,
-        org.kstacks.devs.config.MediaProperties media,
-        org.kstacks.devs.config.StaticHlsProperties staticHls
+        MediaProperties media,
+        StaticHlsProperties staticHls
     ) {
         return new R2ObjectStorage(
-            client, presigner, r2.bucket(), media.uploadExpiryMinutes(), staticHls.allowedPathPrefix()
+            client, presigner, require(r2.bucket(), "R2 Bucket"),
+                media.uploadExpiryMinutes(), staticHls.allowedPathPrefix()
         );
     }
 
     private StaticCredentialsProvider credentials(R2Properties properties) {
         return StaticCredentialsProvider.create(AwsBasicCredentials.create(
-            require(properties.accessKeyId(), "R2 access key"), require(properties.secretAccessKey(), "R2 secret key")
+            require(properties.accessKeyId(), "R2 access key"),
+                require(properties.secretAccessKey(), "R2 secret key")
         ));
     }
 
     private static String require(String value, String name) {
-        if (value == null || value.isBlank()) throw new IllegalStateException(name + " is required when R2 is enabled");
+        if (value == null || value.isBlank())
+            throw new IllegalStateException(name + " is required when R2 is enabled");
         return value;
     }
 }
