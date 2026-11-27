@@ -17,6 +17,10 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
+import org.springframework.security.oauth2.core.OAuth2Error;
+import org.springframework.security.oauth2.core.OAuth2TokenValidator;
+import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtValidators;
@@ -75,9 +79,15 @@ public class SecurityConfiguration {
                         .withJwkSource(new ImmutableJWKSet<SecurityContext>(new JWKSet(jwk)))
                         .jwsAlgorithm(SignatureAlgorithm.ES256)
                         .build();
-                if (!properties.issuer().isBlank()) {
-                    decoder.setJwtValidator(JwtValidators.createDefaultWithIssuer(properties.issuer()));
-                }
+                var baseValidator = properties.issuer().isBlank()
+                        ? JwtValidators.createDefault()
+                        : JwtValidators.createDefaultWithIssuer(properties.issuer());
+                OAuth2TokenValidator<Jwt> typeValidator = jwt -> "access".equals(jwt.getClaimAsString("type"))
+                        ? OAuth2TokenValidatorResult.success()
+                        : OAuth2TokenValidatorResult.failure(
+                                new OAuth2Error("invalid_token",
+                                        "Expected an access token", null));
+                decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(baseValidator, typeValidator));
                 return decoder;
             } catch (Exception exception) {
                 throw new IllegalStateException(
@@ -97,7 +107,8 @@ public class SecurityConfiguration {
 
             http.csrf(AbstractHttpConfigurer::disable)
                     .cors(configurer -> configurer.configurationSource(cors))
-                    .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                    .sessionManagement(session ->
+                            session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                     .authorizeHttpRequests(auth -> auth
                             .dispatcherTypeMatchers(
                                     DispatcherType.FORWARD,
@@ -129,7 +140,8 @@ public class SecurityConfiguration {
         ) throws Exception {
             http.csrf(AbstractHttpConfigurer::disable)
                     .cors(configurer -> configurer.configurationSource(cors))
-                    .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                    .sessionManagement(session ->
+                            session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                     .authorizeHttpRequests(auth -> {
                         auth.dispatcherTypeMatchers(
                                 DispatcherType.FORWARD,
