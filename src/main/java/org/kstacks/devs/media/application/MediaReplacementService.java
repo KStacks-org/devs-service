@@ -4,6 +4,7 @@ import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import org.kstacks.devs.config.MediaProperties;
 import org.kstacks.devs.content.domain.ContentUnitEntity;
+import org.kstacks.devs.content.domain.LearningContentEntity;
 import org.kstacks.devs.media.api.MediaDtos;
 import org.kstacks.devs.media.domain.MediaAssetEntity;
 import org.kstacks.devs.media.domain.MediaAssetRepository;
@@ -99,21 +100,28 @@ public class MediaReplacementService {
     }
 
     private ContentUnitEntity findUnit(UUID contentId, UUID unitId, boolean lock) {
-        var unit = entityManager.find(
-            ContentUnitEntity.class,
-            unitId,
-            lock ? LockModeType.PESSIMISTIC_WRITE : LockModeType.NONE
+        String notFoundMessage = "Lesson not found";
+
+        LearningContentEntity content = findEntity(LearningContentEntity.class, contentId, lock);
+        throwNotFoundIf(content == null, notFoundMessage);
+
+        ContentUnitEntity unit = findEntity(ContentUnitEntity.class, unitId, lock);
+        throwNotFoundIf(
+                unit == null || unit.getContent() == null || !contentId.equals(unit.getContent().getId()),
+                notFoundMessage
         );
-        if (unit == null || unit.getContent() == null || !contentId.equals(unit.getContent().getId())) {
-            throw notFound("Lesson not found");
+
+        if (lock && (content.isDeleted() || content.isPurgeClaimed() || unit.isDeleted() || unit.isPurgeClaimed())) {
+            throw conflict("Trashed lesson content cannot be changed");
         }
+
         return unit;
     }
 
     private MediaAssetEntity findMedia(UUID mediaId, boolean lock) {
         if (lock) {
-            var media = entityManager.find(MediaAssetEntity.class, mediaId, LockModeType.PESSIMISTIC_WRITE);
-            if (media == null) throw notFound("Media not found");
+            MediaAssetEntity media = findEntity(MediaAssetEntity.class, mediaId, true);
+            throwNotFoundIf(media == null, "Media not found");
             return media;
         }
         return mediaRepository.findById(mediaId).orElseThrow(() -> notFound("Media not found"));
@@ -139,5 +147,15 @@ public class MediaReplacementService {
 
     private ResponseStatusException notFound(String message) {
         return new ResponseStatusException(HttpStatus.NOT_FOUND, message);
+    }
+
+    private void throwNotFoundIf(boolean isInvalid, String message) {
+        if (isInvalid) {
+            throw notFound(message);
+        }
+    }
+
+    private <T> T findEntity(Class<T> entityClass, UUID id, boolean lock) {
+        return entityManager.find(entityClass, id, lock ? LockModeType.PESSIMISTIC_WRITE : LockModeType.NONE);
     }
 }
