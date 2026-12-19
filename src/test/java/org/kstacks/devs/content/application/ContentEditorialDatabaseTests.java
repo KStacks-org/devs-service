@@ -22,6 +22,7 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
@@ -218,6 +219,260 @@ class ContentEditorialDatabaseTests {
         assertBadRequest(() -> curriculumService.replace(content.getId(), new ContentDtos.CurriculumRequest(
             List.of(), List.of(secondId, firstId)
         )));
+    }
+
+    @Test
+    void publishedCourseCannotDeleteItsOnlyLesson() {
+        LearningContentEntity content = saveContent("published-course-delete", ContentKind.COURSE);
+        MediaAssetEntity media = mediaAssets.save(readyMedia("only"));
+        ContentUnitEntity unit = new ContentUnitEntity(
+                "only",
+                1,
+                "Only lesson",
+                null,
+                null,
+                null,
+                media
+        );
+        content.addUnit(unit);
+        content = contents.saveAndFlush(content);
+        UUID unitId = content.getUnits().getFirst().getId();
+
+        contentService.publish(content.getId());
+
+        final UUID contentId = content.getId();
+        assertConflict(() -> contentService.deleteUnit(contentId, unitId));
+    }
+
+    @Test
+    void publishedSeriesEnforcesLessonCountAndNonEmptySectionsOnDelete() {
+        LearningContentEntity content = saveContent("published-series-delete", ContentKind.SERIES);
+        MediaAssetEntity m1 = mediaAssets.save(readyMedia("s1"));
+        MediaAssetEntity m2 = mediaAssets.save(readyMedia("s2"));
+        MediaAssetEntity m3 = mediaAssets.save(readyMedia("s3"));
+        ContentSectionEntity sectionA = new ContentSectionEntity(
+                1,
+                "Section A",
+                null,
+                null,
+                null
+        );
+        ContentSectionEntity sectionB = new ContentSectionEntity(
+                2,
+                "Section B",
+                null,
+                null,
+                null
+        );
+        content.addSection(sectionA);
+        content.addSection(sectionB);
+
+        ContentUnitEntity u1 = new ContentUnitEntity(
+                "u1",
+                1,
+                "U1",
+                null,
+                null,
+                null,
+                m1
+        );
+        ContentUnitEntity u2 = new ContentUnitEntity(
+                "u2",
+                2,
+                "U2",
+                null,
+                null,
+                null,
+                m2
+        );
+        ContentUnitEntity u3 = new ContentUnitEntity(
+                "u3",
+                3,
+                "U3",
+                null,
+                null,
+                null,
+                m3
+        );
+        u1.organize(sectionA, 1);
+        u2.organize(sectionA, 2);
+        u3.organize(sectionB, 3);
+        content.addUnit(u1);
+        content.addUnit(u2);
+        content.addUnit(u3);
+        content = contents.saveAndFlush(content);
+
+        UUID contentId = content.getId();
+        contentService.publish(contentId);
+
+        // Deleting the sole lesson in Section B would leave Section B empty
+        assertConflict(() -> contentService.deleteUnit(contentId, u3.getId()));
+
+        // Deleting one of two lessons in Section A still leaves >= 2 total and both sections non-empty
+        ContentDtos.ContentUnit deleted = contentService.deleteUnit(contentId, u1.getId());
+        assertThat(deleted.deletedAt()).isNotNull();
+
+        // Deleting another lesson would drop below 2 lessons and empty Section A
+        assertConflict(() -> contentService.deleteUnit(contentId, u2.getId()));
+    }
+
+    @Test
+    void courseRejectsRestoringSecondActiveLessonButKeepsRestoreIdempotent() {
+        LearningContentEntity content = saveContent("course-restore-cap", ContentKind.COURSE);
+        MediaAssetEntity m1 = mediaAssets.save(readyMedia("c1"));
+        MediaAssetEntity m2 = mediaAssets.save(readyMedia("c2"));
+        ContentUnitEntity first = new ContentUnitEntity(
+                "first",
+                1,
+                "First",
+                null,
+                null,
+                null,
+                m1
+        );
+        content.addUnit(first);
+        content = contents.saveAndFlush(content);
+        UUID contentId = content.getId();
+        UUID firstId = content.getUnits().getFirst().getId();
+
+        contentService.deleteUnit(contentId, firstId);
+        contentService.addUnit(contentId, new ContentDtos.UnitRequest(
+                "second",
+                1,
+                "Second",
+                null,
+                null,
+                null,
+                m2.getId(),
+                null
+        ));
+        UUID secondId = contentService.adminDetails(contentId).units().getFirst().id();
+
+        assertConflict(() -> contentService.restoreUnit(contentId, firstId));
+        assertThat(contentService.restoreUnit(contentId, secondId).id()).isEqualTo(secondId);
+    }
+
+    @Test
+    void publishedSeriesRejectsRestoringIntoSectionedSeriesOrWithoutReadyMedia() {
+        // Case 1: Published sectioned series cannot restore an unsectioned lesson
+        LearningContentEntity sectioned = saveContent("restore-sectioned", ContentKind.SERIES);
+        MediaAssetEntity sm1 = mediaAssets.save(readyMedia("sm1"));
+        MediaAssetEntity sm2 = mediaAssets.save(readyMedia("sm2"));
+        MediaAssetEntity sm3 = mediaAssets.save(readyMedia("sm3"));
+        ContentSectionEntity section = new ContentSectionEntity(
+                1,
+                "Core",
+                null,
+                null,
+                null
+        );
+        sectioned.addSection(section);
+        ContentUnitEntity su1 = new ContentUnitEntity(
+                "su1",
+                1,
+                "SU1",
+                null,
+                null,
+                null,
+                sm1
+        );
+        ContentUnitEntity su2 = new ContentUnitEntity(
+                "su2",
+                2,
+                "SU2",
+                null,
+                null,
+                null,
+                sm2
+        );
+        ContentUnitEntity su3 = new ContentUnitEntity(
+                "su3",
+                3,
+                "SU3",
+                null,
+                null,
+                null,
+                sm3
+        );
+        su1.organize(section, 1);
+        su2.organize(section, 2);
+        su3.organize(section, 3);
+        sectioned.addUnit(su1);
+        sectioned.addUnit(su2);
+        sectioned.addUnit(su3);
+        sectioned = contents.saveAndFlush(sectioned);
+        UUID sectionedId = sectioned.getId();
+
+        contentService.publish(sectionedId);
+        contentService.deleteUnit(sectionedId, su3.getId());
+        assertConflict(() -> contentService.restoreUnit(sectionedId, su3.getId()));
+
+        // Case 2: Published flat series cannot restore a lesson without ready media
+        LearningContentEntity flat = saveContent("restore-unready", ContentKind.SERIES);
+        MediaAssetEntity fm1 = mediaAssets.save(readyMedia("fm1"));
+        MediaAssetEntity fm2 = mediaAssets.save(readyMedia("fm2"));
+        ContentUnitEntity fu1 = new ContentUnitEntity(
+                "fu1",
+                1,
+                "FU1",
+                null,
+                null,
+                null,
+                fm1
+        );
+        ContentUnitEntity fu2 = new ContentUnitEntity(
+                "fu2",
+                2,
+                "FU2",
+                null,
+                null,
+                null,
+                fm2
+        );
+        ContentUnitEntity noMedia = new ContentUnitEntity(
+                "no-media",
+                3,
+                "No Media",
+                null,
+                null,
+                null,
+                null
+        );
+        flat.addUnit(fu1);
+        flat.addUnit(fu2);
+        flat.addUnit(noMedia);
+        flat = contents.saveAndFlush(flat);
+        UUID flatId = flat.getId();
+
+        contentService.deleteUnit(flatId, noMedia.getId());
+        contentService.publish(flatId);
+        assertConflict(() -> contentService.restoreUnit(flatId, noMedia.getId()));
+    }
+
+    @Test
+    void purgeClaimedLessonCannotBeRestored() {
+        LearningContentEntity content = saveContent("claimed-lesson-restore", ContentKind.SERIES);
+        ContentUnitEntity unit = new ContentUnitEntity(
+                "claimed",
+                1,
+                "Claimed",
+                null,
+                null,
+                null,
+                null
+        );
+        content.addUnit(unit);
+        content = contents.saveAndFlush(content);
+        ContentUnitEntity managedUnit = content.getUnits().getFirst();
+
+        managedUnit.softDelete(Duration.ZERO);
+        assertThat(managedUnit.claimForPurge(Instant.now().plusSeconds(1))).isTrue();
+        entityManager.flush();
+        entityManager.clear();
+
+        UUID contentId = content.getId();
+        UUID unitId = managedUnit.getId();
+        assertConflict(() -> contentService.restoreUnit(contentId, unitId));
     }
 
     private LearningContentEntity saveContent(String suffix, ContentKind kind) {
