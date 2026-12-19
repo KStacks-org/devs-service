@@ -17,6 +17,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -25,18 +26,20 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class HttpStaticHlsPackageValidatorTests {
     private HttpServer server;
     private HttpStaticHlsPackageValidator validator;
+    private List<String> userAgents;
 
     @BeforeEach
     void setUp() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.start();
-        var properties = new StaticHlsProperties(
+        StaticHlsProperties properties = new StaticHlsProperties(
             true,
             URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/"),
             "pilots",
             Duration.ofSeconds(2)
         );
         validator = new HttpStaticHlsPackageValidator(properties, new StaticHlsLocationResolver(properties));
+        userAgents = new CopyOnWriteArrayList<>();
     }
 
     @AfterEach
@@ -62,6 +65,9 @@ class HttpStaticHlsPackageValidatorTests {
             List.of(new MediaCaptionTrack("en", "English", "pilots/lesson/v1/captions/en.vtt", true))
         );
         assertThat(result.durationSeconds()).isEqualTo(6);
+        assertThat(userAgents)
+                .isNotEmpty()
+                .allSatisfy(ua -> assertThat(ua).isEqualTo("kstacks-devs-service/1.0"));
     }
 
     @Test
@@ -140,6 +146,35 @@ class HttpStaticHlsPackageValidatorTests {
                 assertThat(exception.getReason()).contains("incomplete"));
     }
 
+    @Test
+    void acceptsLargeTextFilesUpToOneMebibyteAndRejectsOversizedOnes() {
+        String largeValidVtt = "WEBVTT\n\n" + "a".repeat(300 * 1024);
+        String oversizedVtt = "WEBVTT\n\n" + "a".repeat(1024 * 1024);
+        respond("/pilots/size/v1/captions/large.vtt", largeValidVtt);
+        respond("/pilots/size/v1/captions/oversized.vtt", oversizedVtt);
+
+        assertThatCode(() -> validator.validateCaptions(List.of(
+            new MediaCaptionTrack(
+                    "en",
+                    "English",
+                    "pilots/size/v1/captions/large.vtt",
+                    true
+            )
+        ))).doesNotThrowAnyException();
+
+        assertThatThrownBy(() -> validator.validateCaptions(List.of(
+            new MediaCaptionTrack(
+                    "en",
+                    "English",
+                    "pilots/size/v1/captions/oversized.vtt",
+                    true
+            )
+        ))).isInstanceOfSatisfying(ResponseStatusException.class, exception -> {
+            assertThat(exception.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
+            assertThat(exception.getReason()).contains("unexpectedly large");
+        });
+    }
+
     private String variant() {
         return "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg_00001.m4s\n#EXT-X-ENDLIST\n";
     }
@@ -154,6 +189,7 @@ class HttpStaticHlsPackageValidatorTests {
     }
 
     private void write(HttpExchange exchange, String body) throws IOException {
+        userAgents.add(exchange.getRequestHeaders().getFirst("User-Agent"));
         var bytes = body.getBytes(StandardCharsets.UTF_8);
         exchange.sendResponseHeaders(200, bytes.length);
         try (var response = exchange.getResponseBody()) {
