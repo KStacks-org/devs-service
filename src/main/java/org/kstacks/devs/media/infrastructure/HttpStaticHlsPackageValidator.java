@@ -21,7 +21,7 @@ import java.util.regex.Pattern;
 
 @Component
 public class HttpStaticHlsPackageValidator implements StaticHlsPackageValidator {
-    private static final int MAX_TEXT_FILE_BYTES = 256 * 1024;
+    private static final int MAX_TEXT_FILE_BYTES = 1024 * 1024;
     private static final Pattern STREAM_INFO = Pattern.compile("^#EXT-X-STREAM-INF:", Pattern.CASE_INSENSITIVE);
     private static final Pattern TARGET_DURATION = Pattern.compile("^#EXT-X-TARGETDURATION:(\\d+)$");
     private static final Pattern EXTINF = Pattern.compile("^#EXTINF:([^,]+),.*$");
@@ -168,6 +168,7 @@ public class HttpStaticHlsPackageValidator implements StaticHlsPackageValidator 
         var request = HttpRequest.newBuilder(locations.resolve(path))
             .timeout(properties.validationTimeout())
             .header("Accept", "application/vnd.apple.mpegurl, application/x-mpegURL, text/vtt, text/plain")
+            .header("User-Agent", "kstacks-devs-service/1.0")
             .GET()
             .build();
         try {
