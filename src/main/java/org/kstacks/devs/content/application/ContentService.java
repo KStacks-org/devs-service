@@ -1,17 +1,7 @@
 package org.kstacks.devs.content.application;
 
 import org.kstacks.devs.content.api.ContentDtos;
-import org.kstacks.devs.content.domain.ContentKind;
-import org.kstacks.devs.content.domain.ContentUnitEntity;
-import org.kstacks.devs.content.domain.InstructorEntity;
-import org.kstacks.devs.content.domain.InstructorRepository;
-import org.kstacks.devs.content.domain.LearningContentEntity;
-import org.kstacks.devs.content.domain.LearningContentRepository;
-import org.kstacks.devs.content.domain.PublicationStatus;
-import org.kstacks.devs.content.domain.SpokenLanguage;
-import org.kstacks.devs.content.domain.TagEntity;
-import org.kstacks.devs.content.domain.TagGroup;
-import org.kstacks.devs.content.domain.TagRepository;
+import org.kstacks.devs.content.domain.*;
 import org.kstacks.devs.media.domain.MediaAssetRepository;
 import org.kstacks.devs.media.domain.MediaStatus;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -246,24 +236,53 @@ public class ContentService {
 
     @Transactional
     public ContentDtos.LearningContent publish(UUID id) {
-        var content = find(id);
-        var units = content.getActiveUnits();
-        if (units.isEmpty()) throw badRequest("At least one learning unit is required");
-        if (content.getKind() == ContentKind.COURSE && units.size() != 1) throw badRequest("A course must contain exactly one unit");
-        if (content.getKind() == ContentKind.SERIES && units.size() < 2) throw badRequest("A series must contain at least two units");
-        if (content.getKind() == ContentKind.COURSE && !content.getSections().isEmpty()) throw badRequest("Courses cannot contain sections");
-        if (content.getKind() == ContentKind.SERIES && !content.getSections().isEmpty()) {
-            if (units.stream().anyMatch(unit -> unit.getSection() == null)) {
-                throw badRequest("Every lesson must belong to a section before publishing");
+        LearningContentEntity content = find(id);
+        List<ContentUnitEntity> units = content.getActiveUnits();
+        List<ContentSectionEntity> sections = content.getSections();
+        ContentKind kind = content.getKind();
+
+        if (units.isEmpty()) {
+            throw badRequest("At least one learning unit is required");
+        }
+
+        if (kind == ContentKind.COURSE) {
+            if (units.size() != 1) {
+                throw badRequest("A course must contain exactly one unit");
             }
-            if (content.getSections().stream().anyMatch(section -> units.stream()
-                .noneMatch(unit -> section.equals(unit.getSection())))) {
-                throw badRequest("Every section must contain at least one lesson before publishing");
+
+            if (!sections.isEmpty()) {
+                throw badRequest("Courses cannot contain sections");
             }
         }
-        if (units.stream().anyMatch(unit -> unit.getMedia() == null || unit.getMedia().getStatus() != MediaStatus.READY)) {
+
+        if (kind == ContentKind.SERIES) {
+            if (units.size() < 2) {
+                throw badRequest("A series must contain at least two units");
+            }
+
+            if (!sections.isEmpty()) {
+                if (units.stream().anyMatch(unit -> unit.getSection() == null)) {
+                    throw badRequest("Every lesson must belong to a section before publishing");
+                }
+
+                if (
+                        sections.stream()
+                                .anyMatch(section -> units.stream()
+                                        .noneMatch(unit -> section.equals(unit.getSection())))
+                ) {
+                    throw badRequest("Every section must contain at least one lesson before publishing");
+                }
+            }
+        }
+
+        if (
+                units.stream()
+                        .map(ContentUnitEntity::getMedia)
+                        .anyMatch(media -> media == null || media.getStatus() != MediaStatus.READY)
+        ) {
             throw badRequest("Every unit must have ready media before publishing");
         }
+
         content.publish();
         return mapper.toDto(content);
     }
@@ -330,8 +349,29 @@ public class ContentService {
 
     @Transactional
     public ContentDtos.ContentUnit deleteUnit(UUID contentId, UUID unitId) {
-        var content = find(contentId);
-        var unit = activeUnit(content, unitId);
+        LearningContentEntity content = find(contentId);
+        ContentUnitEntity unit = activeUnit(content, unitId);
+
+        if (content.isPurgeClaimed() || unit.isPurgeClaimed()) {
+            throw conflict("Content or unit is purge claimed");
+        }
+
+        if (content.getStatus() == PublicationStatus.PUBLISHED) {
+            int unitsAfterDeletion = content.getActiveUnits().size() - 1;
+            ContentKind kind = content.getKind();
+
+            boolean wouldLeaveSectionEmpty = !content.getSections().isEmpty() && unit.getSection() != null
+                    && content.getActiveUnits().stream()
+                    .filter(other -> !other.getId().equals(unit.getId()))
+                    .noneMatch(other -> unit.getSection().equals(other.getSection()));
+            if (
+                    (kind == ContentKind.COURSE && unitsAfterDeletion < 1) ||
+                            (kind == ContentKind.SERIES && (unitsAfterDeletion < 2 || wouldLeaveSectionEmpty))
+            ) {
+                throw conflict("Archive or unpublish content before deleting a required lesson");
+            }
+        }
+
         unit.organize(null, nextPositionAfterAll(content));
         unit.softDelete(TRASH_RETENTION);
         return mapper.toUnitDto(unit);
@@ -349,13 +389,38 @@ public class ContentService {
 
     @Transactional
     public ContentDtos.ContentUnit restoreUnit(UUID contentId, UUID unitId) {
-        var content = find(contentId);
-        var unit = content.getUnits().stream().filter(candidate -> candidate.getId().equals(unitId)).findFirst()
-            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Lesson not found"));
-        if (unit.isDeleted()) {
-            unit.restoreFromTrash();
-            unit.organize(null, nextUnusedPosition(content, unit));
+        LearningContentEntity content = find(contentId);
+        ContentUnitEntity unit = content.getUnits()
+                .stream()
+                .filter(candidate -> candidate.getId().equals(unitId))
+                .findFirst()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Lesson not found"));
+
+        if (content.isPurgeClaimed() || unit.isPurgeClaimed()) {
+            throw conflict("Content or unit is purge claimed");
         }
+
+        if (!unit.isDeleted()) {
+            return mapper.toUnitDto(unit);
+        }
+
+        if (content.getKind() == ContentKind.COURSE && !content.getActiveUnits().isEmpty()) {
+            throw conflict("Course already has an active lesson");
+        }
+
+        if (content.getStatus() == PublicationStatus.PUBLISHED) {
+            if (!content.getSections().isEmpty()) {
+                throw conflict("A lesson must have a section in a published sectioned series");
+            }
+
+            if (unit.getMedia() == null || unit.getMedia().getStatus() != MediaStatus.READY) {
+                throw conflict("Active lesson must have media ready");
+            }
+        }
+
+        unit.restoreFromTrash();
+        unit.organize(null, nextUnusedPosition(content, unit));
+
         return mapper.toUnitDto(unit);
     }
 
